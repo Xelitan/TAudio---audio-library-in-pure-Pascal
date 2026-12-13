@@ -2823,6 +2823,7 @@ begin
           if (Channels = 1) = (Dec.Acmod = 1) then Dec.Downmix(Samples, Count);
         end;
         if SampleRate = 0 then SampleRate := Dec.SampleRate;
+        if not Native then ReportFloatProgress(Samples, Count, Channels, SampleRate);
         Inc(Frames);
       end;
       Inc(Pos, Size);
@@ -2854,7 +2855,7 @@ begin
       FHandle.FFrames[i].Right := SignedToSample(V, 16);
     end
     else
-      FHandle.FFrames[i].Right := 0;
+      FHandle.FFrames[i].Right := FHandle.FFrames[i].Left; //mono
   end;
   Result := True;
 end;

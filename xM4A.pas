@@ -570,6 +570,14 @@ var Buf: TBytes;
     Aac: TAacDecoder;
     Ac3: TAc3Decoder;
     Src: PSingle;
+
+  //encoder delay to drop (edit list), at the given output rate
+  function SkipFor(Rate: Integer): Int64;
+  begin
+    if (Timescale > 0) and (Rate > 0) then Result := Round(SkipTs * Rate / Timescale)
+    else Result := 0;
+  end;
+
 begin
   Result := False;
   Samples := nil;
@@ -606,6 +614,7 @@ begin
             if Ac3.DecodeFrame(@Buf[N], Min(Decoded, Frames[i].Size - N)) > 0 then begin
               Channels := Ac3.Downmix(Samples, Count);
               SampleRate := Ac3.SampleRate;
+              ReportFloatProgress(Samples, Count, Channels, SampleRate, SkipFor(SampleRate));
             end;
           except
             on E: EAc3Error do begin
@@ -637,6 +646,7 @@ begin
       Src := Aac.Output;
       Move(Src^, Samples[Count], N * Channels * SizeOf(Single));
       Inc(Count, N * Channels);
+      ReportFloatProgress(Samples, Count, Channels, Aac.SampleRate, SkipFor(Aac.SampleRate));
     end;
     if Channels = 0 then Exit;
     // the output rate is known after the first frame (SBR doubles it)
@@ -728,7 +738,7 @@ begin
       Handle.FFrames[i].Right := SignedToSample(V, 16);
     end
     else
-      Handle.FFrames[i].Right := 0;
+      Handle.FFrames[i].Right := Handle.FFrames[i].Left; //mono
   end;
 end;
 

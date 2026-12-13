@@ -1608,7 +1608,7 @@ var V: array of TVoice;
   procedure PutFrame(ALeft, ARight: Integer);
   begin
     if TotalFrames >= Length(Audio.FFrames) then
-      SetLength(Audio.FFrames, Length(Audio.FFrames) + 65536);
+      SetLength(Audio.FFrames, Length(Audio.FFrames) * 2 + 65536);
 
     Audio.FFrames[TotalFrames].Left := ALeft;
     Audio.FFrames[TotalFrames].Right := ARight;
@@ -2438,6 +2438,9 @@ begin
         PutFrame(LI, RI);
       end;
     end;
+
+    //publish the rendered row (async loading / streaming playback)
+    ReportProgress(Audio, TotalFrames);
 
     Order := NextOrder;
     Row := NextRow;

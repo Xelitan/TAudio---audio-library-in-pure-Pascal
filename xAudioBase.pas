@@ -14,7 +14,7 @@ interface
 //                                                                            //
 ////////////////////////////////////////////////////////////////////////////////
 
-uses Classes, SysUtils, xStreams, Dialogs, xAudio;
+uses Classes, SysUtils, Types, Math, xStreams, Dialogs, xAudio, xStreaming;
 
 type
   { TAudioBase }
@@ -64,7 +64,94 @@ const //IMA ADPCM tables, shared by the WAV and AIFF decoders
   procedure RegisterAudioFormat(Ext: String; ClassName: TAudioBaseClass; CanSave: Boolean = False);
   function FindFormatByExt(Ext: String; Saving: Boolean = False): TAudioBaseClass;
 
+  //--- progressive decoding (streaming playback) -------------------------
+  //While TXelAudio.LoadFromFileAsync runs, the decoder thread sets these.
+  //Decoders call the Report* procedures as they go, so playback can start
+  //before the whole file is decoded. Outside of an async load they do
+  //nothing. They raise EXelAudioAbort when loading was cancelled.
+
+  //frames 0..FramesReady-1 of Handle.FFrames are final
+  procedure ReportProgress(Handle: TXelAudio; FramesReady: Integer; Force: Boolean = False);
+  //the decoder knows the exact final length
+  procedure ReportTotalFrames(Handle: TXelAudio; Total: Int64);
+  //float decoders (AAC, AC-3): Samples[0..SampleCount-1] are final, interleaved
+  //with Channels channels; frame k of the result is frame k+SkipFrames of Samples
+  procedure ReportFloatProgress(const Samples: TSingleDynArray; SampleCount: Int64;
+    Channels, Rate: Integer; SkipFrames: Int64 = 0);
+
+threadvar
+  LoadTarget: TXelAudio;  //object being filled by the async loader
+  LoadSink: TPcmBuffer;   //where decoded audio is published
+  LoadStream: TStream;    //source file, for the length estimate
+
 implementation
+
+const PROGRESS_MIN = 4096; //publish in pieces of at least this many frames
+
+procedure ReportProgress(Handle: TXelAudio; FramesReady: Integer; Force: Boolean);
+var S: TPcmBuffer;
+    From, n, i: Integer;
+    Tmp: array of SmallInt;
+begin
+  S := LoadSink;
+  if (S = nil) or (Handle <> LoadTarget) then Exit;
+  if S.Aborted then raise EXelAudioAbort.Create('Loading cancelled');
+
+  if FramesReady > Length(Handle.FFrames) then FramesReady := Length(Handle.FFrames);
+  From := S.Sent;
+  n := FramesReady - From;
+  if (n <= 0) or ((n < PROGRESS_MIN) and not Force) then Exit;
+  if Handle.FSampleRate < 1 then Exit;
+  if S.SampleRate = 0 then S.SampleRate := Handle.FSampleRate;
+
+  SetLength(Tmp, n * 2);
+  for i:=0 to n-1 do begin
+    Tmp[2*i]   := SampleToS16(Handle.FFrames[From+i].Left,  Handle.FSampleSize);
+    Tmp[2*i+1] := SampleToS16(Handle.FFrames[From+i].Right, Handle.FSampleSize);
+  end;
+
+  if LoadStream <> nil then S.SetSourceProgress(LoadStream.Position, LoadStream.Size);
+  S.Append(@Tmp[0], n);
+  S.Sent := FramesReady;
+end;
+
+procedure ReportTotalFrames(Handle: TXelAudio; Total: Int64);
+begin
+  if (LoadSink <> nil) and (Handle = LoadTarget) and (Total > 0) then
+    LoadSink.TotalHint := Total;
+end;
+
+procedure ReportFloatProgress(const Samples: TSingleDynArray; SampleCount: Int64;
+  Channels, Rate: Integer; SkipFrames: Int64);
+var S: TPcmBuffer;
+    From, n, i, Idx: Int64;
+    V: Integer;
+    Tmp: array of SmallInt;
+begin
+  S := LoadSink;
+  if S = nil then Exit;
+  if S.Aborted then raise EXelAudioAbort.Create('Loading cancelled');
+  if (Channels < 1) or (Rate < 1) then Exit;
+
+  From := S.Sent;
+  n := SampleCount div Channels - SkipFrames - From;
+  if n < PROGRESS_MIN then Exit;
+  if S.SampleRate = 0 then S.SampleRate := Rate;
+
+  //same conversion as the loaders use for FFrames
+  SetLength(Tmp, n * 2);
+  for i:=0 to n-1 do begin
+    Idx := (From + i + SkipFrames) * Channels;
+    V := EnsureRange(Round(Samples[Idx] * 32768), -32768, 32767);
+    Tmp[2*i] := V;
+    if Channels > 1 then V := EnsureRange(Round(Samples[Idx+1] * 32768), -32768, 32767);
+    Tmp[2*i+1] := V;
+  end;
+
+  if LoadStream <> nil then S.SetSourceProgress(LoadStream.Position, LoadStream.Size);
+  S.Append(@Tmp[0], n);
+  S.Sent := From + n;
+end;
 var AudioFormatList: array of TAudioFormat;
     AudioFormatListLen: Integer = 0;
 

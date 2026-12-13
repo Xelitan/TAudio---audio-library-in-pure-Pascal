@@ -14,7 +14,7 @@ interface
 //                                                                            //
 ////////////////////////////////////////////////////////////////////////////////
 
-uses Graphics, Classes, SysUtils, Math, BufStream, xStreams, Dialogs, xPlayback;
+uses Graphics, Classes, SysUtils, Math, BufStream, xStreams, Dialogs, xPlayback, xStreaming;
 
 type
   TXelAudioFrame = record
@@ -26,7 +26,24 @@ type
 
  TXelAudio = class
   private
+    //streaming (async) state
+    FLoader: TThread;
+    FPlayer: TStreamPlayer;
+    FPcm: TPcmBuffer;
+    FOnLoaded: TNotifyEvent;
+    FLoadError: String;
+    FPrebuffer: Extended;
     function GetTotalSamples: Integer;
+    procedure LoaderDone;
+    procedure FinishLoad;
+    procedure StopPlayer;
+    function StreamRate: Integer;
+    function GetIsLoading: Boolean;
+    function GetIsPlaying: Boolean;
+    function GetIsPaused: Boolean;
+    function GetPosition: Extended;
+    function GetLoadedDuration: Extended;
+    function GetExpectedDuration: Extended;
   public
     FSampleSize: Byte;
     FSampleRate: Integer;
@@ -65,11 +82,122 @@ type
 
     property TotalSamples: Integer read GetTotalSamples;
     property Duration: Extended read GetDuration;
+
+  public
+    //--- streaming API ------------------------------------------------------
+    //Non-blocking: decoding runs in a background thread and playback starts
+    //as soon as PrebufferSeconds of audio are ready. Call these from one
+    //thread (normally the main/GUI thread). The classic, blocking API above
+    //(LoadFromFile, Play, SaveToFile...) keeps working as before.
+
+    constructor Create;
+    destructor Destroy; override;
+
+    //starts decoding Filename in the background, returns at once.
+    //FFrames/Duration are filled when loading finishes (OnLoaded).
+    //Raises on unknown extension or when the file cannot be opened.
+    function LoadFromFileAsync(const Filename: String; AutoPlay: Boolean = False): Boolean;
+    //LoadFromFileAsync + play as soon as possible
+    function LoadAndPlay(const Filename: String): Boolean;
+    //blocks until the background load is finished; True when it succeeded
+    function WaitForLoad: Boolean;
+    //stops a background load (the data decoded so far is dropped)
+    procedure CancelLoad;
+
+    //non-blocking playback from FromSeconds; works while loading (plays what
+    //is decoded, waits for the rest) and after loading (plays FFrames,
+    //including any edits)
+    function PlayAsync(FromSeconds: Extended = 0): Boolean;
+    procedure Pause;
+    procedure Resume;
+
+    property IsLoading: Boolean read GetIsLoading;
+    property IsPlaying: Boolean read GetIsPlaying;
+    property IsPaused: Boolean read GetIsPaused;
+    //current playback position in seconds
+    property Position: Extended read GetPosition;
+    //seconds decoded so far
+    property LoadedDuration: Extended read GetLoadedDuration;
+    //final length: an estimate while loading, exact afterwards
+    property ExpectedDuration: Extended read GetExpectedDuration;
+    //why the last async load failed ('' = ok)
+    property LoadError: String read FLoadError;
+    //how much audio to decode before playback starts (default 1 s)
+    property PrebufferSeconds: Extended read FPrebuffer write FPrebuffer;
+    //fired in the main thread when an async load has finished (ok or not)
+    property OnLoaded: TNotifyEvent read FOnLoaded write FOnLoaded;
+    //advanced: the 16 bit stereo PCM decoded so far / being played (nil when
+    //none). Owned by TXelAudio; thread-safe to read (Frames, Read, SampleRate)
+    property StreamBuffer: TPcmBuffer read FPcm;
   end;
 
 implementation
 
 uses xAudioBase;
+
+type
+  { TXelLoadThread - decodes a file into Target, publishing audio to Sink }
+
+  TXelLoadThread = class(TThread)
+  private
+    FOwner: TXelAudio;
+    FStream: TStream;
+    FExt: String;
+  public
+    Target: TXelAudio;
+    Sink: TPcmBuffer;
+    Ok: Boolean;
+    Error: String;
+    Completed: Boolean; //Execute has finished its work
+    constructor Create(AOwner: TXelAudio; AStream: TStream; const AExt: String; ASink: TPcmBuffer);
+    destructor Destroy; override;
+  protected
+    procedure Execute; override;
+  end;
+
+constructor TXelLoadThread.Create(AOwner: TXelAudio; AStream: TStream; const AExt: String; ASink: TPcmBuffer);
+begin
+  FOwner := AOwner;
+  FStream := AStream;
+  FExt := AExt;
+  Sink := ASink;
+  Target := TXelAudio.Create;
+  FreeOnTerminate := False;
+  inherited Create(False);
+end;
+
+destructor TXelLoadThread.Destroy;
+begin
+  inherited Destroy; //waits for Execute
+  FStream.Free;
+  Target.Free;
+end;
+
+procedure TXelLoadThread.Execute;
+begin
+  LoadTarget := Target;
+  LoadSink := Sink;
+  LoadStream := FStream;
+  try
+    try
+      Ok := Target.LoadFromStream(FStream, FExt);
+      //formats that do not report progress are published here in one piece
+      if Ok then ReportProgress(Target, Length(Target.FFrames), True);
+      if Length(Target.FFrames) = 0 then Ok := False;
+    except
+      on E: EXelAudioAbort do begin Ok := False; Error := 'Loading cancelled'; end;
+      on E: Exception do begin Ok := False; Error := E.Message; end;
+    end;
+    if (not Ok) and (Error = '') then Error := 'Cannot decode the file';
+  finally
+    LoadTarget := nil;
+    LoadSink := nil;
+    LoadStream := nil;
+    Sink.MarkDone;
+    Completed := True;
+  end;
+  if not Sink.Aborted then Queue(@FOwner.LoaderDone);
+end;
 
 //rescale a signed sample between bit depths
 function ConvertDepth(V: LongInt; FromBits, ToBits: Byte): LongInt;
@@ -162,7 +290,8 @@ end;
 
 procedure TXelAudio.Stop;
 begin
-  StopPlayback;
+  StopPlayback; //classic Play
+  StopPlayer;   //PlayAsync / LoadAndPlay
 end;
 
 procedure TXelAudio.Normalize;
@@ -583,6 +712,7 @@ function TXelAudio.LoadFromStream(Str: TStream; Ext: String): Boolean;
 var AClassName: TAudioBaseClass;
     Obj: TAudioBase;
 begin
+  if FLoader <> nil then CancelLoad;
   AClassName := FindFormatByExt(Ext);
   if AClassName = nil then raise Exception.Create('Unsupported extension');
 
@@ -622,6 +752,216 @@ begin
   finally
     F.Free;
   end;
+end;
+
+
+{ TXelAudio - streaming API }
+
+constructor TXelAudio.Create;
+begin
+  inherited Create;
+  FPrebuffer := 1.0;
+end;
+
+destructor TXelAudio.Destroy;
+begin
+  CancelLoad;
+  StopPlayer;
+  FreeAndNil(FPcm);
+  TThread.RemoveQueuedEvents(@LoaderDone);
+  inherited Destroy;
+end;
+
+function TXelAudio.LoadFromFileAsync(const Filename: String; AutoPlay: Boolean): Boolean;
+var Ext: String;
+    F: TStream;
+begin
+  Result := False;
+  CancelLoad;
+  StopPlayer;
+  StopPlayback;
+
+  Ext := Copy(LowerCase(ExtractFileExt(Filename)), 2, 99);
+  if FindFormatByExt(Ext) = nil then raise Exception.Create('Unsupported extension');
+
+  //opened here, so a missing file raises in the caller's thread
+  F := TBufferedFileStream.Create(Filename, fmOpenRead or fmShareDenyNone);
+
+  FreeAndNil(FPcm);
+  FPcm := TPcmBuffer.Create;
+  SetLength(FFrames, 0);
+  FLoadError := '';
+
+  FLoader := TXelLoadThread.Create(Self, F, Ext, FPcm);
+
+  if AutoPlay then PlayAsync(0);
+  Result := True;
+end;
+
+function TXelAudio.LoadAndPlay(const Filename: String): Boolean;
+begin
+  Result := LoadFromFileAsync(Filename, True);
+end;
+
+procedure TXelAudio.LoaderDone;
+begin
+  FinishLoad;
+end;
+
+//main thread: takes over the decoded frames once the loader has finished
+procedure TXelAudio.FinishLoad;
+var T: TXelLoadThread;
+begin
+  if FLoader = nil then Exit;
+  T := TXelLoadThread(FLoader);
+  if not T.Completed then Exit;
+
+  FLoader := nil;
+  T.WaitFor;
+  if T.Ok then begin
+    FFrames := T.Target.FFrames;
+    FSampleRate := T.Target.FSampleRate;
+    FSampleSize := T.Target.FSampleSize;
+  end;
+  FLoadError := T.Error;
+  T.Free;
+
+  if Assigned(FOnLoaded) then FOnLoaded(Self);
+end;
+
+function TXelAudio.WaitForLoad: Boolean;
+begin
+  //no FLoader.WaitFor here: in the main thread WaitFor runs queued events,
+  //one of them (LoaderDone) frees the very thread being waited for
+  while FLoader <> nil do begin
+    if TXelLoadThread(FLoader).Completed then
+      FinishLoad
+    else if GetCurrentThreadId = MainThreadID then
+      CheckSynchronize(5)
+    else
+      Sleep(5);
+  end;
+  Result := FLoadError = '';
+end;
+
+procedure TXelAudio.CancelLoad;
+var T: TXelLoadThread;
+begin
+  if FLoader = nil then Exit;
+  T := TXelLoadThread(FLoader);
+  FLoader := nil;
+  StopPlayer;             //it reads the buffer that is about to go away
+  T.Sink.Aborted := True; //the decoder stops at its next progress report
+  T.WaitFor;
+  T.Free;
+  FreeAndNil(FPcm);
+  FLoadError := 'Loading cancelled';
+end;
+
+procedure TXelAudio.StopPlayer;
+var P: TStreamPlayer;
+begin
+  if FPlayer = nil then Exit;
+  //detach first: waiting may run queued events (OnLoaded) that call back in
+  P := FPlayer;
+  FPlayer := nil;
+  P.Abort;
+  P.Free;
+end;
+
+function TXelAudio.PlayAsync(FromSeconds: Extended): Boolean;
+var Rate, i: Integer;
+    Tmp: array of SmallInt;
+begin
+  Result := False;
+  StopPlayer;
+  StopPlayback;
+  if (FLoader <> nil) and TXelLoadThread(FLoader).Completed then FinishLoad;
+
+  if FLoader = nil then begin
+    //not loading: play FFrames as they are now (they may have been edited)
+    if (Length(FFrames) = 0) or (FSampleRate < 1) then Exit;
+    FreeAndNil(FPcm);
+    FPcm := TPcmBuffer.Create;
+    FPcm.SampleRate := FSampleRate;
+    SetLength(Tmp, Length(FFrames) * 2);
+    for i:=0 to High(FFrames) do begin
+      Tmp[2*i]   := SampleToS16(FFrames[i].Left,  FSampleSize);
+      Tmp[2*i+1] := SampleToS16(FFrames[i].Right, FSampleSize);
+    end;
+    FPcm.Append(@Tmp[0], Length(FFrames));
+    FPcm.MarkDone;
+  end;
+
+  Rate := FPcm.SampleRate;
+  if FromSeconds < 0 then FromSeconds := 0;
+  FPlayer := TStreamPlayer.Create(FPcm, Round(FromSeconds * Rate), FPrebuffer);
+  Result := True;
+end;
+
+procedure TXelAudio.Pause;
+begin
+  if FPlayer <> nil then FPlayer.Paused := True;
+end;
+
+procedure TXelAudio.Resume;
+begin
+  if FPlayer <> nil then FPlayer.Paused := False;
+end;
+
+function TXelAudio.StreamRate: Integer;
+begin
+  if (FLoader <> nil) and (FPcm <> nil) then Result := FPcm.SampleRate
+  else if FPcm <> nil then begin
+    Result := FPcm.SampleRate;
+    if Result < 1 then Result := FSampleRate;
+  end
+  else Result := FSampleRate;
+end;
+
+function TXelAudio.GetIsLoading: Boolean;
+begin
+  if (FLoader <> nil) and TXelLoadThread(FLoader).Completed then FinishLoad;
+  Result := FLoader <> nil;
+end;
+
+function TXelAudio.GetIsPlaying: Boolean;
+begin
+  Result := (FPlayer <> nil) and not FPlayer.Ended;
+end;
+
+function TXelAudio.GetIsPaused: Boolean;
+begin
+  Result := GetIsPlaying and FPlayer.Paused;
+end;
+
+function TXelAudio.GetPosition: Extended;
+var Rate: Integer;
+begin
+  Result := 0;
+  if FPlayer = nil then Exit;
+  Rate := StreamRate;
+  if Rate > 0 then Result := FPlayer.Position / Rate;
+end;
+
+function TXelAudio.GetLoadedDuration: Extended;
+var Rate: Integer;
+begin
+  if GetIsLoading then begin
+    Rate := FPcm.SampleRate;
+    if Rate > 0 then Result := FPcm.Frames / Rate else Result := 0;
+  end
+  else Result := Duration;
+end;
+
+function TXelAudio.GetExpectedDuration: Extended;
+var Rate: Integer;
+begin
+  if GetIsLoading then begin
+    Rate := FPcm.SampleRate;
+    if Rate > 0 then Result := FPcm.EstimatedFrames / Rate else Result := 0;
+  end
+  else Result := Duration;
 end;
 
 end.

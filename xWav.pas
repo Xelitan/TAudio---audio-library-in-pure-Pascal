@@ -394,21 +394,21 @@ begin
     NumFrames := AudioDataSize div NumChannels;
     SetLength(FHandle.FFrames, NumFrames);
     FHandle.FSampleSize := 16;
+    ReportTotalFrames(FHandle, NumFrames);
 
-    if Compression = 6 then
-      for i:=0 to NumFrames-1 do begin
+    for i:=0 to NumFrames-1 do begin
+      if Compression = 6 then begin
         FHandle.FFrames[i].Left := ALaw_Decode2(r.getI);
-        FHandle.FFrames[i].Right := 0;
-        if NumChannels>1 then
-          FHandle.FFrames[i].Right := ALaw_Decode2(r.getI);
+        if NumChannels>1 then FHandle.FFrames[i].Right := ALaw_Decode2(r.getI)
+        else FHandle.FFrames[i].Right := FHandle.FFrames[i].Left;
       end
-    else
-      for i:=0 to NumFrames-1 do begin
+      else begin
         FHandle.FFrames[i].Left := MuLaw_Decode2(r.getI);
-        FHandle.FFrames[i].Right := 0;
-        if NumChannels>1 then
-          FHandle.FFrames[i].Right := MuLaw_Decode2(r.getI);
+        if NumChannels>1 then FHandle.FFrames[i].Right := MuLaw_Decode2(r.getI)
+        else FHandle.FFrames[i].Right := FHandle.FFrames[i].Left;
       end;
+      if (i and 16383) = 16383 then ReportProgress(FHandle, i+1);
+    end;
   end
   else begin
     //PCM
@@ -420,39 +420,25 @@ begin
     NumFrames := AudioDataSize div (FHandle.FSampleSize * NumChannels div 8);
 
     SetLength(FHandle.FFrames, NumFrames);
+    ReportTotalFrames(FHandle, NumFrames);
 
     for i:=0 to NumFrames-1 do begin
-      FHandle.FFrames[i].Left := 0;
-      FHandle.FFrames[i].Right := 0;
-    end;
-
-    if FHandle.FSampleSize = 8 then begin
-    for i:=0 to NumFrames-1 do begin
-      FHandle.FFrames[i].Left := r.getU;
-      if NumChannels>1 then
-        FHandle.FFrames[i].Right := r.getU;
-    end;
-  end
-  else if FHandle.FSampleSize = 16 then begin
-    for i:=0 to NumFrames-1 do begin
-      FHandle.FFrames[i].Left := r.getU2;
-      if NumChannels>1 then
-        FHandle.FFrames[i].Right := r.getU2;
-    end;
-  end
-  else if FHandle.FSampleSize = 24 then begin
-    for i:=0 to NumFrames-1 do begin
-      FHandle.FFrames[i].Left := r.getU3;
-      if NumChannels>1 then
-        FHandle.FFrames[i].Right := r.getU3;
-    end;
-  end
-    else begin
-      for i:=0 to NumFrames-1 do begin
-        FHandle.FFrames[i].Left := r.getU4;
-        if NumChannels>1 then
-          FHandle.FFrames[i].Right := r.getU4;
+      case FHandle.FSampleSize of
+        8:  FHandle.FFrames[i].Left := r.getU;
+        16: FHandle.FFrames[i].Left := r.getU2;
+        24: FHandle.FFrames[i].Left := r.getU3;
+        else FHandle.FFrames[i].Left := r.getU4;
       end;
+      if NumChannels > 1 then
+        case FHandle.FSampleSize of
+          8:  FHandle.FFrames[i].Right := r.getU;
+          16: FHandle.FFrames[i].Right := r.getU2;
+          24: FHandle.FFrames[i].Right := r.getU3;
+          else FHandle.FFrames[i].Right := r.getU4;
+        end
+      else
+        FHandle.FFrames[i].Right := FHandle.FFrames[i].Left;
+      if (i and 16383) = 16383 then ReportProgress(FHandle, i+1);
     end;
   end;
 

@@ -859,6 +859,7 @@ begin
   end;
 
   SetLength(FHandle.FFrames, Info.TotalSamples);
+  ReportTotalFrames(FHandle, Info.TotalSamples);
 
   BR := TBitReader.Create(Str);
   try
@@ -895,6 +896,7 @@ begin
           end;
         end;
         Inc(Written, BlockSize);
+        ReportProgress(FHandle, Integer(Written));
       end;
     except
       on EFlacError do ; //keep what was decoded from a truncated stream

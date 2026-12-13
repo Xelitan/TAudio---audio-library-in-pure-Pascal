@@ -2841,6 +2841,11 @@ end;
   Author: Erik Hofman(erik@ehofman.com) }
 function pdmp3_open_feed(var id: TPdmp3Handle): Integer;
 begin
+  //the handle is usually a local (stack) variable: clear all of it, leftover
+  //garbage in side info / scalefactors / reservoir otherwise turns into
+  //huge floats and raises EInvalidOp ("Invalid floating point operation")
+  FillChar(id, SizeOf(id), 0);
+
   id.OStart := 0;
   id.IStart := 0;
   id.IEnd := 0;

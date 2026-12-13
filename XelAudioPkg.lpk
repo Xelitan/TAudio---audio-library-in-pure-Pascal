@@ -12,8 +12,8 @@
     </CompilerOptions>
     <Description Value="Play and edit audio files. Supports WAV, MP3, OGG, AIFF, AU, CAF, M4A, AAC, AC3, E-AC3, MKV, AVI, MOD, XM, S3M, IT"/>
     <License Value="MIT"/>
-    <Version Major="1" Minor="2"/>
-    <Files Count="38">
+    <Version Major="1" Minor="1"/>
+    <Files Count="39">
       <Item1>
         <Filename Value="XelAudio.pas"/>
         <HasRegisterProc Value="True"/>
@@ -167,6 +167,10 @@
         <Filename Value="xAVI.pas"/>
         <UnitName Value="xAVI"/>
       </Item38>
+      <Item39>
+        <Filename Value="xStreaming.pas"/>
+        <UnitName Value="xStreaming"/>
+      </Item39>
     </Files>
     <CompatibilityMode Value="True"/>
     <RequiredPkgs Count="2">
